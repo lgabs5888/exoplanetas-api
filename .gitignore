@@ -1,4 +1,4 @@
-# Datos generados en ejecución (base de datos, archivos subidos, modelos reentrenados)
+# Base de datos generada en ejecución (es lo único que se guarda en almacenamiento/)
 almacenamiento/*
 !almacenamiento/.gitkeep
 
