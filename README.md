@@ -188,7 +188,7 @@ sqlite3 almacenamiento/exoplanetas.db < db/schema.sql
 
 ## Entrenamiento
 
-1. `POST /modelo/entrenar` con `{"activar": true}`. Responde `202` y el entrenamiento corre en segundo plano (con unas 5000 filas tarda entre uno y dos minutos).
+1. `POST /modelo/entrenar` con `{"activar": true}`. Responde `202` y el entrenamiento corre en segundo plano (con unas 5000 filas tarda unos 5 minutos).
 2. Tomo las filas con `resultado_real` (cargas y predicciones validadas), sin repetir huellas y ordenadas por id. Necesito al menos 5 estrellas con planeta y 5 sin planeta.
 3. Aplico el mismo preprocesamiento del notebook (`limpiar_curvas` + `espectro_fourier`), los hiperparámetros del notebook 03 y `scale_pos_weight` = negativos / positivos.
 4. Con validación cruzada estratificada de 5 pliegues obtengo las predicciones fuera de pliegue, elijo el umbral que maximiza F1 y calculo AP, recall, precisión, F1 y la matriz de confusión.
