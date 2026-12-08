@@ -48,6 +48,90 @@ def leer_csv(contenido: bytes, requiere_etiqueta=False):
     return X, y
 
 
+TAM_BLOQUE = 500   # filas que se validan a la vez, para no llenar la memoria con archivos grandes
+
+
+def leer_filas(archivo, con_etiqueta: bool):
+    """Lee un CSV de Kepler y valida cada fila por separado.
+
+    `archivo` puede ser un objeto de archivo o bytes. Se lee con todo como texto y cada columna
+    FLUX se convierte con `pd.to_numeric(errors="coerce")`. Una fila es inválida si algún FLUX está
+    vacío, no es un número o es infinito, o (solo si `con_etiqueta`) si LABEL no es 1 ni 2.
+    En las predicciones (`con_etiqueta=False`) la columna LABEL se ignora.
+
+    Lanza ErrorDatos si el archivo completo no sirve (no es un CSV, no tiene filas o le faltan columnas).
+    Devuelve un dict con: total, numeros (número de fila de cada fila válida), X (float32),
+    y (0/1, solo con etiqueta), invalidas y motivos (los primeros MAX_MOTIVOS).
+    """
+    if isinstance(archivo, (bytes, bytearray)):
+        archivo = io.BytesIO(archivo)
+    try:
+        lector = pd.read_csv(archivo, dtype=str, keep_default_na=False, chunksize=TAM_BLOQUE)
+        bloque = next(lector, None)
+    except pd.errors.EmptyDataError:
+        raise ErrorDatos("El archivo está vacío.")
+    except Exception as e:  # noqa: BLE001
+        raise ErrorDatos(f"No es un CSV legible: {e}")
+    if bloque is None or bloque.empty:
+        raise ErrorDatos("El CSV no tiene filas.")
+    bloque.columns = bloque.columns.str.strip()
+    faltan = [c for c in COLUMNAS_FLUX if c not in bloque.columns]
+    if faltan:
+        raise ErrorDatos(f"Faltan {len(faltan)} columnas de flujo (por ejemplo {faltan[0]}). "
+                         f"Se esperan FLUX.1 a FLUX.{N_MEDICIONES}.")
+    if con_etiqueta and "LABEL" not in bloque.columns:
+        raise ErrorDatos("Falta la columna LABEL: en una carga cada fila debe traer su valor real (1 o 2).")
+
+    res = {"total": 0, "numeros": [], "X": [], "y": [], "invalidas": 0, "motivos": []}
+    try:
+        while bloque is not None:
+            bloque.columns = bloque.columns.str.strip()
+            _validar_bloque(bloque, con_etiqueta, res)
+            bloque = next(lector, None)
+    except ErrorDatos:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise ErrorDatos(f"No es un CSV legible: {e}")
+    res["X"] = np.vstack(res["X"]) if res["X"] else np.empty((0, N_MEDICIONES), dtype=np.float32)
+    res["y"] = np.asarray(res["y"], dtype=int) if con_etiqueta else None
+    return res
+
+
+def _validar_bloque(bloque, con_etiqueta, res):
+    inicio = res["total"]
+    res["total"] += len(bloque)
+    crudo = bloque[COLUMNAS_FLUX].fillna("")
+    X = crudo.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+    malas = ~np.isfinite(X)
+    if con_etiqueta:
+        etiqueta = pd.to_numeric(bloque["LABEL"].fillna("").str.strip(), errors="coerce").to_numpy()
+        etiqueta_ok = np.isin(etiqueta, (1, 2))
+    validas = []
+    for i in range(len(bloque)):
+        motivo = None
+        if con_etiqueta and not etiqueta_ok[i]:
+            motivo = "LABEL debe ser 1 o 2"
+        elif malas[i].any():
+            j = int(np.argmax(malas[i]))
+            if str(crudo.iat[i, j]).strip() == "":
+                motivo = f"{COLUMNAS_FLUX[j]} está vacío"
+            elif np.isinf(X[i, j]):
+                motivo = f"{COLUMNAS_FLUX[j]} es infinito"
+            else:
+                motivo = f"{COLUMNAS_FLUX[j]} no es un número"
+        if motivo is None:
+            validas.append(i)
+            continue
+        res["invalidas"] += 1
+        if len(res["motivos"]) < config.MAX_MOTIVOS:
+            res["motivos"].append(f"Fila {inicio + i + 1}: {motivo}")
+    if validas:
+        res["numeros"].extend(inicio + i + 1 for i in validas)
+        res["X"].append(X[validas].astype(np.float32))
+        if con_etiqueta:
+            res["y"].extend((etiqueta[validas] == 2).astype(int).tolist())   # 2 -> 1 (con planeta), 1 -> 0
+
+
 def caracteristicas(X, sigma=config.SIGMA, ventana=config.VENTANA):
     return espectro_fourier(limpiar_curvas(X, ventana=ventana, sigma=sigma))
 
