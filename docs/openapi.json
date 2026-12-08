@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Exoplanetas IA - Servicio de predicción",
-    "description": "\nAPI REST que predice si una estrella tiene un **exoplaneta** a partir de su curva de luz\n(3.197 mediciones de brillo del telescopio Kepler de la NASA).\n\n* **Predicciones:** enviar datos al modelo y obtener la clasificación.\n* **Historial:** consultar las predicciones previas, con los datos enviados y el resultado.\n* **Modelo:** métricas de rendimiento y versiones.\n* **Entrenamiento:** enviar un archivo de entrenamiento y solicitar el reentrenamiento.\n",
-    "version": "1.0.0"
+    "description": "\nAPI REST que predice si una estrella tiene un **exoplaneta** a partir de su curva de luz\n(3.197 mediciones de brillo del telescopio Kepler de la NASA).\n\nLa base de datos empieza vacía y **toda la información se guarda en ella**: las filas de los CSV cargados,\nlas predicciones y los modelos entrenados. No se trabaja con archivos.\n\nFlujo de uso:\n\n1. **Datos:** cargar un CSV con `LABEL` (`POST /datos/cargas`). Cada fila se valida: las inválidas y las\n   duplicadas no se cargan, y la respuesta dice cuántas hubo de cada tipo.\n2. **Entrenamiento:** entrenar una versión (`POST /modelo/entrenar`) con las filas cargadas y las\n   predicciones validadas por una persona.\n3. **Modelo:** revisar las métricas y su evolución por versión (`GET /modelo/metricas`).\n4. **Predicciones:** predecir estrellas nuevas (`POST /predicciones` o `POST /predicciones/archivo`).\n5. **Validación humana:** ingresar a mano el valor real de cada predicción (`PUT /predicciones/{id}/resultado-real`).\n6. Cargar más datos y reentrenar.\n",
+    "version": "2.0.0"
   },
   "paths": {
     "/salud": {
@@ -11,7 +11,8 @@
         "tags": [
           "Sistema"
         ],
-        "summary": "Estado del servicio",
+        "summary": "Estado del servicio y versión activa del modelo",
+        "description": "Indica si el servicio responde y qué versión del modelo está activa (vacío si todavía no hay).",
         "operationId": "salud_salud_get",
         "responses": {
           "200": {
@@ -25,13 +26,101 @@
         }
       }
     },
+    "/datos/cargas": {
+      "get": {
+        "tags": [
+          "Datos"
+        ],
+        "summary": "Listar las cargas realizadas",
+        "description": "Resumen de cada archivo cargado, de la carga más reciente a la más antigua.",
+        "operationId": "listar_cargas_datos_cargas_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Carga"
+                  },
+                  "type": "array",
+                  "title": "Response Listar Cargas Datos Cargas Get"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "Datos"
+        ],
+        "summary": "Cargar un CSV con estrellas etiquetadas",
+        "description": "Valida el archivo fila por fila y lo compara con la base:\n\n* fila **inválida** (FLUX vacío, no numérico o infinito, o LABEL distinto de 1 y 2): no se carga;\n* fila **duplicada** (ya está en la base o se repite en el mismo archivo): no se carga;\n* fila **nueva**: se registra en `predicciones` con `origen = 'carga'` y su valor en `resultado_real`.\n\nEl archivo no se guarda en disco: solo sus filas, en la base de datos. Si el archivo completo no sirve\n(no es un CSV, no tiene filas, faltan columnas FLUX o LABEL), responde 422 y no registra nada.",
+        "operationId": "cargar_datos_datos_cargas_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_cargar_datos_datos_cargas_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResultadoCarga"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/datos/resumen": {
+      "get": {
+        "tags": [
+          "Datos"
+        ],
+        "summary": "Resumen de la base de datos",
+        "description": "Cuántas filas hay de cargas y de predicciones, cuántas validó una persona y con cuántas se entrenaría.",
+        "operationId": "resumen_datos_datos_resumen_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResumenDatos"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/predicciones": {
       "post": {
         "tags": [
           "Predicciones"
         ],
         "summary": "Clasificar una curva de luz (JSON)",
-        "description": "Envía las 3.197 mediciones de brillo de una estrella y devuelve si tiene un exoplaneta.",
+        "description": "Envía las 3.197 mediciones de brillo de una estrella y devuelve si tiene un exoplaneta.\nSe registra una fila nueva con `resultado_ia` lleno y `resultado_real` vacío.",
         "operationId": "predecir_predicciones_post",
         "requestBody": {
           "required": true,
@@ -70,10 +159,54 @@
         "tags": [
           "Predicciones"
         ],
-        "summary": "Historial de predicciones",
-        "description": "Lista las predicciones previas, de la más reciente a la más antigua.\nPara ver los datos enviados de una predicción, usa `GET /predicciones/{id}`.",
+        "summary": "Historial de la tabla predicciones",
+        "description": "Lista las filas de la tabla `predicciones`, de la más reciente a la más antigua, sin el flujo.\nCada fila trae `resultado_ia` (lo que generó la IA) y `resultado_real` (el valor real) y la versión\ndel modelo que la predijo. El filtro `estado` se aplica a las predicciones.",
         "operationId": "historial_predicciones_get",
         "parameters": [
+          {
+            "name": "origen",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "carga",
+                    "prediccion"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo filas cargadas o solo predicciones.",
+              "title": "Origen"
+            },
+            "description": "Solo filas cargadas o solo predicciones."
+          },
+          {
+            "name": "estado",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "pendiente",
+                    "validada"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Solo predicciones sin valor real (pendiente) o con valor real (validada).",
+              "title": "Estado"
+            },
+            "description": "Solo predicciones sin valor real (pendiente) o con valor real (validada)."
+          },
           {
             "name": "limite",
             "in": "query",
@@ -95,16 +228,6 @@
               "minimum": 0,
               "default": 0,
               "title": "Desplazamiento"
-            }
-          },
-          {
-            "name": "solo_con_planeta",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "boolean",
-              "default": false,
-              "title": "Solo Con Planeta"
             }
           }
         ],
@@ -138,7 +261,7 @@
           "Predicciones"
         ],
         "summary": "Clasificar varias curvas desde un CSV",
-        "description": "Clasifica cada fila del CSV. Si el archivo trae la columna LABEL, se guarda como etiqueta real\npara poder comparar después las predicciones con la realidad.",
+        "description": "Valida cada fila y registra una predicción por cada estrella válida, con `resultado_ia` lleno y\n`resultado_real` vacío. Las filas inválidas no se predicen y se informan con su motivo.\nSi el archivo trae la columna LABEL, se ignora: el valor real solo lo ingresa una persona.\nMáximo 1000 filas por archivo (`MAX_FILAS_PREDICCION`).",
         "operationId": "predecir_archivo_predicciones_archivo_post",
         "requestBody": {
           "content": {
@@ -179,7 +302,8 @@
         "tags": [
           "Predicciones"
         ],
-        "summary": "Detalle de una predicción, con los datos enviados",
+        "summary": "Detalle de una fila, con los 3.197 valores del flujo",
+        "description": "Devuelve una fila de la tabla `predicciones` (cargada o predicha) con las 3.197 mediciones de brillo\nguardadas, además de `resultado_ia` y `resultado_real`.",
         "operationId": "detalle_prediccion_predicciones__prediccion_id__get",
         "parameters": [
           {
@@ -198,7 +322,109 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PrediccionDetalle"
+                  "$ref": "#/components/schemas/FilaDetalle"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/predicciones/{prediccion_id}/resultado-real": {
+      "put": {
+        "tags": [
+          "Validación humana"
+        ],
+        "summary": "Ingresar a mano el valor real de una predicción",
+        "description": "Una persona indica si la estrella realmente tiene planeta (`1`) o no (`0`). No es obligatorio.\nCon `null` se borra la validación. Las predicciones validadas se usan en el siguiente entrenamiento.\nSolo se aplica a filas con `origen = 'prediccion'`: las filas cargadas ya traen su valor real.",
+        "operationId": "validar_prediccion_predicciones__prediccion_id__resultado_real_put",
+        "parameters": [
+          {
+            "name": "prediccion_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "title": "Prediccion Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidacionHumana"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilaHistorial"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/modelo/entrenar": {
+      "post": {
+        "tags": [
+          "Entrenamiento"
+        ],
+        "summary": "Entrenar una nueva versión del modelo",
+        "description": "Entrena una nueva versión (`v1`, `v2`, ...) en segundo plano con las filas que tienen valor real:\nlas cargadas más las predicciones validadas por una persona, sin estrellas repetidas.\nNunca usa lo que generó la IA sin validar.\n\nUsa los hiperparámetros del notebook 03, `scale_pos_weight` = negativos / positivos, validación cruzada\nestratificada de 5 pliegues para las métricas y el umbral que maximiza F1, y entrena el modelo final con\ntodas las filas. Consulta el avance con `GET /modelo/versiones/{modelo_id}`.\n\nResponde 422 si hay menos de 5 estrellas con planeta o menos de 5 sin planeta, y 409 si ya hay un\nentrenamiento en curso.",
+        "operationId": "entrenar_modelo_entrenar_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SolicitudEntrenamiento"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Solicitud"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RespuestaEntrenamiento"
                 }
               }
             }
@@ -221,8 +447,8 @@
         "tags": [
           "Modelo"
         ],
-        "summary": "Métricas de rendimiento del modelo activo",
-        "description": "Devuelve las métricas del modelo activo: validación cruzada y, si existen, las del conjunto de prueba.\nTambién incluye el desempeño observado en las predicciones que llegaron con etiqueta real.",
+        "summary": "Métricas del modelo activo y evolución por versión",
+        "description": "Devuelve:\n\n* las métricas de validación cruzada del modelo activo y las filas con que se entrenó;\n* `monitoreo`: `resultado_ia` frente a `resultado_real` en las predicciones del modelo activo que una\n  persona validó (vp, fp, fn, vn);\n* `evolucion`: cada versión lista, en orden, con su AP, recall, precisión, F1, umbral y filas usadas,\n  para ver cómo varían las métricas de una versión a otra.",
         "operationId": "metricas_modelo_metricas_get",
         "responses": {
           "200": {
@@ -242,6 +468,7 @@
           "Modelo"
         ],
         "summary": "Listar versiones del modelo",
+        "description": "Todas las versiones, de la más reciente a la más antigua. No incluye el modelo guardado (BLOB).",
         "operationId": "versiones_modelo_versiones_get",
         "responses": {
           "200": {
@@ -266,7 +493,8 @@
         "tags": [
           "Modelo"
         ],
-        "summary": "Estado de una versión (útil para seguir un reentrenamiento)",
+        "summary": "Estado de una versión (sirve para seguir un entrenamiento)",
+        "description": "Estado de una versión: `entrenando`, `listo` o `error`, con sus métricas y filas usadas al terminar.\nLa interfaz lo consulta cada pocos segundos mientras entrena. No incluye el modelo guardado (BLOB).",
         "operationId": "version_modelo_versiones__modelo_id__get",
         "parameters": [
           {
@@ -308,7 +536,8 @@
         "tags": [
           "Modelo"
         ],
-        "summary": "Activar una versión anterior (rollback)",
+        "summary": "Activar una versión del modelo",
+        "description": "Hace activa la versión indicada (por ejemplo, para volver a una anterior). Debe estar en estado `listo`.",
         "operationId": "activar_modelo_versiones__modelo_id__activar_put",
         "parameters": [
           {
@@ -344,154 +573,24 @@
           }
         }
       }
-    },
-    "/entrenamiento/archivos": {
-      "get": {
-        "tags": [
-          "Entrenamiento"
-        ],
-        "summary": "Listar archivos de entrenamiento",
-        "operationId": "listar_archivos_entrenamiento_archivos_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/ArchivoEntrenamiento"
-                  },
-                  "type": "array",
-                  "title": "Response Listar Archivos Entrenamiento Archivos Get"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "Entrenamiento"
-        ],
-        "summary": "Enviar un archivo de entrenamiento",
-        "description": "Guarda el archivo y lo valida. Después se puede usar en `POST /modelo/reentrenar`.",
-        "operationId": "subir_archivo_entrenamiento_archivos_post",
-        "requestBody": {
-          "content": {
-            "multipart/form-data": {
-              "schema": {
-                "$ref": "#/components/schemas/Body_subir_archivo_entrenamiento_archivos_post"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ArchivoEntrenamiento"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/modelo/reentrenar": {
-      "post": {
-        "tags": [
-          "Entrenamiento"
-        ],
-        "summary": "Solicitar el reentrenamiento del modelo",
-        "description": "Entrena una nueva versión con el archivo indicado, en segundo plano.\nUsa validación cruzada estratificada de 5 pliegues para calcular las métricas y el umbral.\nConsulta el avance con `GET /modelo/versiones/{modelo_id}`.",
-        "operationId": "reentrenar_modelo_reentrenar_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/SolicitudReentrenamiento"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "202": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/RespuestaReentrenamiento"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      }
     }
   },
   "components": {
     "schemas": {
-      "ArchivoEntrenamiento": {
+      "Body_cargar_datos_datos_cargas_post": {
         "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "nombre_original": {
+          "archivo": {
             "type": "string",
-            "title": "Nombre Original"
-          },
-          "filas": {
-            "type": "integer",
-            "title": "Filas"
-          },
-          "positivos": {
-            "type": "integer",
-            "title": "Positivos"
-          },
-          "tamano_bytes": {
-            "type": "integer",
-            "title": "Tamano Bytes"
-          },
-          "subido_en": {
-            "type": "string",
-            "title": "Subido En"
+            "contentMediaType": "application/octet-stream",
+            "title": "Archivo",
+            "description": "CSV con LABEL (1 = sin planeta, 2 = con planeta) y FLUX.1 a FLUX.3197."
           }
         },
         "type": "object",
         "required": [
-          "id",
-          "nombre_original",
-          "filas",
-          "positivos",
-          "tamano_bytes",
-          "subido_en"
+          "archivo"
         ],
-        "title": "ArchivoEntrenamiento"
+        "title": "Body_cargar_datos_datos_cargas_post"
       },
       "Body_predecir_archivo_predicciones_archivo_post": {
         "properties": {
@@ -499,7 +598,7 @@
             "type": "string",
             "contentMediaType": "application/octet-stream",
             "title": "Archivo",
-            "description": "CSV con columnas FLUX.1 a FLUX.3197 (LABEL opcional)."
+            "description": "CSV con columnas FLUX.1 a FLUX.3197 (LABEL se ignora)."
           }
         },
         "type": "object",
@@ -508,20 +607,48 @@
         ],
         "title": "Body_predecir_archivo_predicciones_archivo_post"
       },
-      "Body_subir_archivo_entrenamiento_archivos_post": {
+      "Carga": {
         "properties": {
-          "archivo": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "nombre_archivo": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
-            "title": "Archivo",
-            "description": "CSV con LABEL y FLUX.1 a FLUX.3197 (formato de exoTrain.csv)."
+            "title": "Nombre Archivo"
+          },
+          "filas_enviadas": {
+            "type": "integer",
+            "title": "Filas Enviadas"
+          },
+          "filas_cargadas": {
+            "type": "integer",
+            "title": "Filas Cargadas"
+          },
+          "filas_duplicadas": {
+            "type": "integer",
+            "title": "Filas Duplicadas"
+          },
+          "filas_invalidas": {
+            "type": "integer",
+            "title": "Filas Invalidas"
+          },
+          "cargado_en": {
+            "type": "string",
+            "title": "Cargado En"
           }
         },
         "type": "object",
         "required": [
-          "archivo"
+          "id",
+          "nombre_archivo",
+          "filas_enviadas",
+          "filas_cargadas",
+          "filas_duplicadas",
+          "filas_invalidas",
+          "cargado_en"
         ],
-        "title": "Body_subir_archivo_entrenamiento_archivos_post"
+        "title": "Carga"
       },
       "CurvaDeLuz": {
         "properties": {
@@ -555,6 +682,253 @@
         ],
         "title": "CurvaDeLuz"
       },
+      "FilaDetalle": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "origen": {
+            "type": "string",
+            "title": "Origen"
+          },
+          "carga_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Carga Id"
+          },
+          "modelo_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Modelo Id"
+          },
+          "modelo_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Modelo Version"
+          },
+          "identificador": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identificador"
+          },
+          "probabilidad": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probabilidad"
+          },
+          "resultado_ia": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resultado Ia"
+          },
+          "resultado_real": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resultado Real"
+          },
+          "validado_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Validado En"
+          },
+          "creado_en": {
+            "type": "string",
+            "title": "Creado En"
+          },
+          "flujo": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array",
+            "title": "Flujo",
+            "description": "Las 3.197 mediciones de brillo de la estrella."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "origen",
+          "carga_id",
+          "modelo_id",
+          "modelo_version",
+          "identificador",
+          "probabilidad",
+          "resultado_ia",
+          "resultado_real",
+          "validado_en",
+          "creado_en",
+          "flujo"
+        ],
+        "title": "FilaDetalle"
+      },
+      "FilaHistorial": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "origen": {
+            "type": "string",
+            "title": "Origen"
+          },
+          "carga_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Carga Id"
+          },
+          "modelo_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Modelo Id"
+          },
+          "modelo_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Modelo Version"
+          },
+          "identificador": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Identificador"
+          },
+          "probabilidad": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Probabilidad"
+          },
+          "resultado_ia": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resultado Ia"
+          },
+          "resultado_real": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resultado Real"
+          },
+          "validado_en": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Validado En"
+          },
+          "creado_en": {
+            "type": "string",
+            "title": "Creado En"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "origen",
+          "carga_id",
+          "modelo_id",
+          "modelo_version",
+          "identificador",
+          "probabilidad",
+          "resultado_ia",
+          "resultado_real",
+          "validado_en",
+          "creado_en"
+        ],
+        "title": "FilaHistorial"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -584,7 +958,7 @@
           },
           "items": {
             "items": {
-              "$ref": "#/components/schemas/PrediccionHistorial"
+              "$ref": "#/components/schemas/FilaHistorial"
             },
             "type": "array",
             "title": "Items"
@@ -599,158 +973,35 @@
         ],
         "title": "PaginaHistorial"
       },
-      "PrediccionDetalle": {
-        "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "identificador": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Identificador"
-          },
-          "origen": {
-            "type": "string",
-            "title": "Origen"
-          },
-          "probabilidad": {
-            "type": "number",
-            "title": "Probabilidad"
-          },
-          "prediccion": {
-            "type": "integer",
-            "title": "Prediccion"
-          },
-          "resultado": {
-            "type": "string",
-            "title": "Resultado"
-          },
-          "etiqueta_real": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Etiqueta Real"
-          },
-          "modelo_version": {
-            "type": "string",
-            "title": "Modelo Version"
-          },
-          "creado_en": {
-            "type": "string",
-            "title": "Creado En"
-          },
-          "datos": {
-            "items": {
-              "type": "number"
-            },
-            "type": "array",
-            "title": "Datos",
-            "description": "Datos enviados: las 3.197 mediciones de brillo."
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "identificador",
-          "origen",
-          "probabilidad",
-          "prediccion",
-          "resultado",
-          "etiqueta_real",
-          "modelo_version",
-          "creado_en",
-          "datos"
-        ],
-        "title": "PrediccionDetalle"
-      },
-      "PrediccionHistorial": {
-        "properties": {
-          "id": {
-            "type": "integer",
-            "title": "Id"
-          },
-          "identificador": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Identificador"
-          },
-          "origen": {
-            "type": "string",
-            "title": "Origen"
-          },
-          "probabilidad": {
-            "type": "number",
-            "title": "Probabilidad"
-          },
-          "prediccion": {
-            "type": "integer",
-            "title": "Prediccion"
-          },
-          "resultado": {
-            "type": "string",
-            "title": "Resultado"
-          },
-          "etiqueta_real": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Etiqueta Real"
-          },
-          "modelo_version": {
-            "type": "string",
-            "title": "Modelo Version"
-          },
-          "creado_en": {
-            "type": "string",
-            "title": "Creado En"
-          }
-        },
-        "type": "object",
-        "required": [
-          "id",
-          "identificador",
-          "origen",
-          "probabilidad",
-          "prediccion",
-          "resultado",
-          "etiqueta_real",
-          "modelo_version",
-          "creado_en"
-        ],
-        "title": "PrediccionHistorial"
-      },
-      "RespuestaReentrenamiento": {
+      "RespuestaEntrenamiento": {
         "properties": {
           "modelo_id": {
             "type": "integer",
             "title": "Modelo Id"
           },
+          "version": {
+            "type": "string",
+            "title": "Version"
+          },
           "estado": {
             "type": "string",
             "title": "Estado"
+          },
+          "filas_entrenamiento": {
+            "type": "integer",
+            "title": "Filas Entrenamiento"
+          },
+          "filas_carga": {
+            "type": "integer",
+            "title": "Filas Carga"
+          },
+          "filas_validadas": {
+            "type": "integer",
+            "title": "Filas Validadas"
+          },
+          "positivos": {
+            "type": "integer",
+            "title": "Positivos"
           },
           "mensaje": {
             "type": "string",
@@ -760,16 +1011,94 @@
         "type": "object",
         "required": [
           "modelo_id",
+          "version",
           "estado",
+          "filas_entrenamiento",
+          "filas_carga",
+          "filas_validadas",
+          "positivos",
           "mensaje"
         ],
-        "title": "RespuestaReentrenamiento"
+        "title": "RespuestaEntrenamiento"
+      },
+      "ResultadoCarga": {
+        "properties": {
+          "carga_id": {
+            "type": "integer",
+            "title": "Carga Id"
+          },
+          "nombre_archivo": {
+            "type": "string",
+            "title": "Nombre Archivo"
+          },
+          "filas_enviadas": {
+            "type": "integer",
+            "title": "Filas Enviadas"
+          },
+          "filas_cargadas": {
+            "type": "integer",
+            "title": "Filas Cargadas",
+            "description": "Filas nuevas registradas en la tabla predicciones."
+          },
+          "filas_duplicadas": {
+            "type": "integer",
+            "title": "Filas Duplicadas",
+            "description": "Ya estaban en la base o se repetían en el mismo archivo."
+          },
+          "filas_invalidas": {
+            "type": "integer",
+            "title": "Filas Invalidas",
+            "description": "Valores vacíos, no numéricos o infinitos, o LABEL distinto de 1 y 2."
+          },
+          "motivos_invalidas": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Motivos Invalidas",
+            "description": "Motivo de las primeras 20 filas inválidas."
+          },
+          "mensaje": {
+            "type": "string",
+            "title": "Mensaje"
+          }
+        },
+        "type": "object",
+        "required": [
+          "carga_id",
+          "nombre_archivo",
+          "filas_enviadas",
+          "filas_cargadas",
+          "filas_duplicadas",
+          "filas_invalidas",
+          "motivos_invalidas",
+          "mensaje"
+        ],
+        "title": "ResultadoCarga"
       },
       "ResultadoLote": {
         "properties": {
           "total": {
             "type": "integer",
-            "title": "Total"
+            "title": "Total",
+            "description": "Filas enviadas en el archivo."
+          },
+          "predichas": {
+            "type": "integer",
+            "title": "Predichas",
+            "description": "Filas válidas que se predijeron y registraron."
+          },
+          "invalidas": {
+            "type": "integer",
+            "title": "Invalidas",
+            "description": "Filas que no se predijeron por tener valores inválidos."
+          },
+          "motivos_invalidas": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Motivos Invalidas"
           },
           "con_planeta": {
             "type": "integer",
@@ -786,6 +1115,9 @@
         "type": "object",
         "required": [
           "total",
+          "predichas",
+          "invalidas",
+          "motivos_invalidas",
           "con_planeta",
           "resultados"
         ],
@@ -813,10 +1145,10 @@
             "title": "Probabilidad",
             "description": "Probabilidad de que la estrella tenga un exoplaneta (0 a 1)."
           },
-          "prediccion": {
+          "resultado_ia": {
             "type": "integer",
-            "title": "Prediccion",
-            "description": "1 = con planeta, 0 = sin planeta."
+            "title": "Resultado Ia",
+            "description": "Lo que generó la IA: 1 = con planeta, 0 = sin planeta."
           },
           "resultado": {
             "type": "string",
@@ -830,7 +1162,7 @@
             "type": "string",
             "title": "Modelo Version"
           },
-          "etiqueta_real": {
+          "resultado_real": {
             "anyOf": [
               {
                 "type": "integer"
@@ -839,7 +1171,8 @@
                 "type": "null"
               }
             ],
-            "title": "Etiqueta Real"
+            "title": "Resultado Real",
+            "description": "Valor real; vacío hasta que una persona lo valida."
           }
         },
         "type": "object",
@@ -847,32 +1180,124 @@
           "id",
           "identificador",
           "probabilidad",
-          "prediccion",
+          "resultado_ia",
           "resultado",
           "umbral",
           "modelo_version"
         ],
         "title": "ResultadoPrediccion"
       },
-      "SolicitudReentrenamiento": {
+      "ResumenDatos": {
         "properties": {
-          "archivo_id": {
+          "filas_carga": {
             "type": "integer",
-            "title": "Archivo Id",
-            "description": "ID del archivo de entrenamiento enviado antes."
+            "title": "Filas Carga",
+            "description": "Filas que vienen de archivos cargados."
           },
-          "activar": {
+          "predicciones": {
+            "type": "integer",
+            "title": "Predicciones",
+            "description": "Filas generadas por la IA."
+          },
+          "predicciones_validadas": {
+            "type": "integer",
+            "title": "Predicciones Validadas",
+            "description": "Predicciones con valor real ingresado por una persona."
+          },
+          "predicciones_pendientes": {
+            "type": "integer",
+            "title": "Predicciones Pendientes"
+          },
+          "filas_para_entrenar": {
+            "type": "integer",
+            "title": "Filas Para Entrenar",
+            "description": "Cargas + predicciones validadas, sin estrellas repetidas."
+          },
+          "positivos_para_entrenar": {
+            "type": "integer",
+            "title": "Positivos Para Entrenar",
+            "description": "Estrellas con planeta entre las filas para entrenar."
+          },
+          "filas_para_entrenar_de_carga": {
+            "type": "integer",
+            "title": "Filas Para Entrenar De Carga"
+          },
+          "filas_para_entrenar_validadas": {
+            "type": "integer",
+            "title": "Filas Para Entrenar Validadas"
+          },
+          "hay_modelo_activo": {
             "type": "boolean",
-            "title": "Activar",
-            "description": "Si es verdadero, la nueva versión pasa a ser la activa al terminar.",
-            "default": true
+            "title": "Hay Modelo Activo"
+          },
+          "modelo_activo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Modelo Activo"
+          },
+          "entrenamiento_en_curso": {
+            "type": "boolean",
+            "title": "Entrenamiento En Curso"
           }
         },
         "type": "object",
         "required": [
-          "archivo_id"
+          "filas_carga",
+          "predicciones",
+          "predicciones_validadas",
+          "predicciones_pendientes",
+          "filas_para_entrenar",
+          "positivos_para_entrenar",
+          "filas_para_entrenar_de_carga",
+          "filas_para_entrenar_validadas",
+          "hay_modelo_activo",
+          "modelo_activo",
+          "entrenamiento_en_curso"
         ],
-        "title": "SolicitudReentrenamiento"
+        "title": "ResumenDatos"
+      },
+      "SolicitudEntrenamiento": {
+        "properties": {
+          "activar": {
+            "type": "boolean",
+            "title": "Activar",
+            "description": "Si es verdadero, la nueva versión pasa a ser la activa al terminar. La primera versión se activa siempre.",
+            "default": true
+          }
+        },
+        "type": "object",
+        "title": "SolicitudEntrenamiento"
+      },
+      "ValidacionHumana": {
+        "properties": {
+          "resultado_real": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "enum": [
+                  0,
+                  1
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resultado Real",
+            "description": "Valor real que ingresa una persona: 1 = con planeta, 0 = sin planeta, null = quitar la validación."
+          }
+        },
+        "type": "object",
+        "required": [
+          "resultado_real"
+        ],
+        "title": "ValidacionHumana"
       },
       "ValidationError": {
         "properties": {
@@ -964,7 +1389,7 @@
             ],
             "title": "Metricas"
           },
-          "archivo_entrenamiento_id": {
+          "filas_entrenamiento": {
             "anyOf": [
               {
                 "type": "integer"
@@ -973,7 +1398,40 @@
                 "type": "null"
               }
             ],
-            "title": "Archivo Entrenamiento Id"
+            "title": "Filas Entrenamiento"
+          },
+          "filas_carga": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filas Carga"
+          },
+          "filas_validadas": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filas Validadas"
+          },
+          "positivos": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Positivos"
           },
           "mensaje_error": {
             "anyOf": [
@@ -1012,7 +1470,10 @@
           "umbral",
           "hiperparametros",
           "metricas",
-          "archivo_entrenamiento_id",
+          "filas_entrenamiento",
+          "filas_carga",
+          "filas_validadas",
+          "positivos",
           "mensaje_error",
           "creado_en",
           "finalizado_en"
@@ -1023,16 +1484,24 @@
   },
   "tags": [
     {
+      "name": "Datos",
+      "description": "Carga de archivos CSV validados fila por fila y resumen de la base."
+    },
+    {
       "name": "Predicciones",
       "description": "Clasificación de curvas de luz e historial."
     },
     {
-      "name": "Modelo",
-      "description": "Métricas de rendimiento y versiones del modelo."
+      "name": "Validación humana",
+      "description": "Una persona ingresa el valor real de cada predicción."
     },
     {
       "name": "Entrenamiento",
-      "description": "Archivos de entrenamiento y reentrenamiento."
+      "description": "Entrenamiento del modelo con los datos de la base."
+    },
+    {
+      "name": "Modelo",
+      "description": "Métricas de rendimiento y versiones del modelo."
     },
     {
       "name": "Sistema",
