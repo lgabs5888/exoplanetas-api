@@ -3,7 +3,7 @@
 Documentación interactiva (Swagger): http://localhost:8000/docs
 """
 from contextlib import asynccontextmanager
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import numpy as np
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
@@ -30,6 +30,7 @@ La base de datos empieza vacía y toda la información se guarda en ella: no se 
 TAGS = [
     {"name": "Datos", "description": "Carga de archivos CSV validados fila por fila y resumen de la base."},
     {"name": "Predicciones", "description": "Clasificación de curvas de luz e historial."},
+    {"name": "Validación humana", "description": "Una persona ingresa el valor real de cada predicción."},
     {"name": "Entrenamiento", "description": "Entrenamiento del modelo con los datos de la base."},
     {"name": "Modelo", "description": "Métricas de rendimiento y versiones del modelo."},
     {"name": "Sistema", "description": "Estado del servicio."},
@@ -61,9 +62,17 @@ class ResultadoPrediccion(BaseModel):
 
 
 class ResultadoLote(BaseModel):
-    total: int
+    total: int = Field(..., description="Filas enviadas en el archivo.")
+    predichas: int = Field(..., description="Filas válidas que se predijeron y registraron.")
+    invalidas: int = Field(..., description="Filas que no se predijeron por tener valores inválidos.")
+    motivos_invalidas: List[str]
     con_planeta: int
     resultados: List[ResultadoPrediccion]
+
+
+class ValidacionHumana(BaseModel):
+    resultado_real: Optional[Literal[0, 1]] = Field(
+        ..., description="Valor real que ingresa una persona: 1 = con planeta, 0 = sin planeta, null = quitar la validación.")
 
 
 class FilaHistorial(BaseModel):
@@ -247,29 +256,47 @@ def predecir(curva: CurvaDeLuz):
 
 @app.post("/predicciones/archivo", response_model=ResultadoLote, tags=["Predicciones"],
           summary="Clasificar varias curvas desde un CSV")
-async def predecir_archivo(archivo: UploadFile = File(..., description="CSV con columnas FLUX.1 a FLUX.3197.")):
-    """Clasifica cada fila del CSV y registra una predicción por estrella."""
+def predecir_archivo(archivo: UploadFile = File(..., description="CSV con columnas FLUX.1 a FLUX.3197 (LABEL se ignora).")):
+    """Valida cada fila y registra una predicción por cada estrella válida, con `resultado_ia` lleno y
+    `resultado_real` vacío. Las filas inválidas no se predicen y se informan con su motivo.
+    Si el archivo trae la columna LABEL, se ignora: el valor real solo lo ingresa una persona.
+    Máximo 1000 filas por archivo (`MAX_FILAS_PREDICCION`)."""
     if modelo.modelo_activo() is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, SIN_MODELO)
     try:
-        X, _ = modelo.leer_csv(await archivo.read())
+        lectura = modelo.leer_filas(archivo.file, con_etiqueta=False)
     except modelo.ErrorDatos as e:
         raise HTTPException(422, str(e))
-    if len(X) > config.MAX_FILAS_PREDICCION:
-        raise HTTPException(413, f"Máximo {config.MAX_FILAS_PREDICCION} filas por archivo.")
-    base = (archivo.filename or "archivo").rsplit(".", 1)[0]
-    res = _clasificar_y_guardar(X, [f"{base} - fila {i + 1}" for i in range(len(X))])
-    return ResultadoLote(total=len(res), con_planeta=sum(r.resultado_ia for r in res), resultados=res)
+    if lectura["total"] > config.MAX_FILAS_PREDICCION:
+        raise HTTPException(413, f"Máximo {config.MAX_FILAS_PREDICCION} filas por archivo; llegaron {lectura['total']}.")
+    base = datos.nombre_base(archivo.filename)
+    res = _clasificar_y_guardar(lectura["X"], [f"{base} - fila {n}" for n in lectura["numeros"]]) if lectura["numeros"] else []
+    return ResultadoLote(total=lectura["total"], predichas=len(res), invalidas=lectura["invalidas"],
+                         motivos_invalidas=lectura["motivos"], con_planeta=sum(r.resultado_ia for r in res),
+                         resultados=res)
 
 
 @app.get("/predicciones", response_model=PaginaHistorial, tags=["Predicciones"],
          summary="Historial de la tabla predicciones")
-def historial(limite: int = Query(20, ge=1, le=200), desplazamiento: int = Query(0, ge=0)):
-    """Lista las filas de la tabla `predicciones`, de la más reciente a la más antigua, sin el flujo."""
+def historial(origen: Optional[Literal["carga", "prediccion"]] = Query(None, description="Solo filas cargadas o solo predicciones."),
+              estado: Optional[Literal["pendiente", "validada"]] = Query(
+                  None, description="Solo predicciones sin valor real (pendiente) o con valor real (validada)."),
+              limite: int = Query(20, ge=1, le=200), desplazamiento: int = Query(0, ge=0)):
+    """Lista las filas de la tabla `predicciones`, de la más reciente a la más antigua, sin el flujo.
+    Cada fila trae `resultado_ia` (lo que generó la IA) y `resultado_real` (el valor real) y la versión
+    del modelo que la predijo. El filtro `estado` se aplica a las predicciones."""
+    condiciones, parametros = [], []
+    if origen:
+        condiciones.append("p.origen = ?")
+        parametros.append(origen)
+    if estado:
+        condiciones.append("p.origen = 'prediccion'")
+        condiciones.append("p.resultado_real IS NULL" if estado == "pendiente" else "p.resultado_real IS NOT NULL")
+    where = f" WHERE {' AND '.join(condiciones)}" if condiciones else ""
     with db.conectar() as con:
-        total = con.execute("SELECT COUNT(*) FROM predicciones").fetchone()[0]
-        filas = con.execute(f"{SELECT_HISTORIAL} ORDER BY p.id DESC LIMIT ? OFFSET ?",
-                            (limite, desplazamiento)).fetchall()
+        total = con.execute(f"SELECT COUNT(*) FROM predicciones p{where}", parametros).fetchone()[0]
+        filas = con.execute(f"{SELECT_HISTORIAL}{where} ORDER BY p.id DESC LIMIT ? OFFSET ?",
+                            (*parametros, limite, desplazamiento)).fetchall()
     return PaginaHistorial(total=total, limite=limite, desplazamiento=desplazamiento,
                            items=[FilaHistorial(**dict(f)) for f in filas])
 
@@ -283,6 +310,25 @@ def detalle_prediccion(prediccion_id: int):
     if fila is None:
         raise HTTPException(404, "Fila no encontrada.")
     return FilaDetalle(**dict(fila), flujo=db.blob_a_flujo(blob["flujo"]).astype(float).tolist())
+
+
+@app.put("/predicciones/{prediccion_id}/resultado-real", response_model=FilaHistorial, tags=["Validación humana"],
+         summary="Ingresar a mano el valor real de una predicción")
+def validar_prediccion(prediccion_id: int, validacion: ValidacionHumana):
+    """Una persona indica si la estrella realmente tiene planeta (`1`) o no (`0`). No es obligatorio.
+    Con `null` se borra la validación. Las predicciones validadas se usan en el siguiente entrenamiento.
+    Solo se aplica a filas con `origen = 'prediccion'`: las filas cargadas ya traen su valor real."""
+    with db.conectar() as con:
+        fila = con.execute("SELECT origen FROM predicciones WHERE id = ?", (prediccion_id,)).fetchone()
+        if fila is None:
+            raise HTTPException(404, "Predicción no encontrada.")
+        if fila["origen"] != "prediccion":
+            raise HTTPException(409, "Las filas cargadas ya traen su valor real.")
+        con.execute("UPDATE predicciones SET resultado_real = ?,"
+                    " validado_en = CASE WHEN ? IS NULL THEN NULL ELSE datetime('now') END WHERE id = ?",
+                    (validacion.resultado_real, validacion.resultado_real, prediccion_id))
+        fila = con.execute(f"{SELECT_HISTORIAL} WHERE p.id = ?", (prediccion_id,)).fetchone()
+    return FilaHistorial(**dict(fila))
 
 
 @app.post("/modelo/entrenar", response_model=RespuestaEntrenamiento, status_code=202, tags=["Entrenamiento"],
@@ -309,24 +355,46 @@ def entrenar(solicitud: Optional[SolicitudEntrenamiento] = None):
                                   f"{r['filas_entrenamiento']} filas. Consulta GET /modelo/versiones/{r['modelo_id']}.")
 
 
-@app.get("/modelo/metricas", tags=["Modelo"], summary="Métricas de rendimiento del modelo activo")
+@app.get("/modelo/metricas", tags=["Modelo"], summary="Métricas del modelo activo y evolución por versión")
 def metricas():
-    """Métricas de validación cruzada del modelo activo y su monitoreo: `resultado_ia` frente a
-    `resultado_real` en las predicciones que una persona validó."""
+    """Devuelve:
+
+    * las métricas de validación cruzada del modelo activo y las filas con que se entrenó;
+    * `monitoreo`: `resultado_ia` frente a `resultado_real` en las predicciones del modelo activo que una
+      persona validó (vp, fp, fn, vn);
+    * `evolucion`: cada versión lista, en orden, con su AP, recall, precisión, F1, umbral y filas usadas,
+      para ver cómo varían las métricas de una versión a otra."""
     activo = modelo.modelo_activo()
     if activo is None:
         raise HTTPException(503, SIN_MODELO)
     with db.conectar() as con:
         filas = con.execute("SELECT resultado_ia, resultado_real FROM predicciones WHERE origen = 'prediccion'"
                             " AND modelo_id = ? AND resultado_real IS NOT NULL", (activo["id"],)).fetchall()
+        listas = con.execute("SELECT id, version, activo, umbral, metricas, filas_entrenamiento, filas_carga,"
+                             " filas_validadas, positivos, finalizado_en FROM modelos WHERE estado = 'listo'"
+                             " ORDER BY id").fetchall()
     monitoreo = None
     if filas:
         y = np.array([f["resultado_real"] for f in filas]); p = np.array([f["resultado_ia"] for f in filas])
-        monitoreo = {"predicciones_validadas": len(filas),
-                     "vp": int(((p == 1) & (y == 1)).sum()), "fp": int(((p == 1) & (y == 0)).sum()),
-                     "fn": int(((p == 0) & (y == 1)).sum()), "vn": int(((p == 0) & (y == 0)).sum())}
+        vp, fp = int(((p == 1) & (y == 1)).sum()), int(((p == 1) & (y == 0)).sum())
+        fn, vn = int(((p == 0) & (y == 1)).sum()), int(((p == 0) & (y == 0)).sum())
+        monitoreo = {"predicciones_validadas": len(filas), "vp": vp, "fp": fp, "fn": fn, "vn": vn,
+                     "aciertos": vp + vn,
+                     "recall": vp / (vp + fn) if vp + fn else None,
+                     "precision": vp / (vp + fp) if vp + fp else None}
+    evolucion = []
+    for f in listas:
+        cv = (db.fila_a_dict(f, ("metricas",))["metricas"] or {}).get("validacion_cruzada", {})
+        evolucion.append({"id": f["id"], "version": f["version"], "activo": bool(f["activo"]),
+                          "ap": cv.get("ap"), "recall": cv.get("recall"), "precision": cv.get("precision"),
+                          "f1": cv.get("f1"), "umbral": f["umbral"], "filas_entrenamiento": f["filas_entrenamiento"],
+                          "filas_carga": f["filas_carga"], "filas_validadas": f["filas_validadas"],
+                          "positivos": f["positivos"], "finalizado_en": f["finalizado_en"]})
     return {"version": activo["version"], "algoritmo": activo["algoritmo"], "umbral": activo["umbral"],
-            "hiperparametros": activo["hiperparametros"], "metricas": activo["metricas"], "monitoreo": monitoreo}
+            "hiperparametros": activo["hiperparametros"], "metricas": activo["metricas"],
+            "filas_entrenamiento": activo["filas_entrenamiento"], "filas_carga": activo["filas_carga"],
+            "filas_validadas": activo["filas_validadas"], "positivos": activo["positivos"],
+            "monitoreo": monitoreo, "evolucion": evolucion}
 
 
 @app.get("/modelo/versiones", response_model=List[VersionModelo], tags=["Modelo"],

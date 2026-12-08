@@ -24,34 +24,6 @@ class ErrorDatos(ValueError):
 
 
 # ---------------------------------------------------------------- lectura de datos
-def leer_csv(contenido: bytes, requiere_etiqueta=False):
-    """Lee un CSV con el formato de Kepler: columnas FLUX.1 ... FLUX.3197 y, opcionalmente, LABEL.
-
-    Devuelve (X, y o None). LABEL se recodifica: 2 -> 1 (con planeta), 1 -> 0.
-    """
-    try:
-        df = pd.read_csv(io.BytesIO(contenido))
-    except Exception as e:  # noqa: BLE001
-        raise ErrorDatos(f"No se pudo leer el CSV: {e}")
-    if df.empty:
-        raise ErrorDatos("El CSV no tiene filas.")
-    faltan = [c for c in COLUMNAS_FLUX if c not in df.columns]
-    if faltan:
-        raise ErrorDatos(f"Faltan {len(faltan)} columnas de flujo (por ejemplo {faltan[0]}). "
-                         f"Se esperan FLUX.1 a FLUX.{N_MEDICIONES}.")
-    X = df[COLUMNAS_FLUX].to_numpy(dtype=np.float64)
-    if not np.isfinite(X).all():
-        raise ErrorDatos("Hay valores vacíos o no numéricos en las columnas de flujo.")
-    y = None
-    if "LABEL" in df.columns:
-        if not set(df["LABEL"].unique()) <= {1, 2}:
-            raise ErrorDatos("La columna LABEL solo puede tener los valores 1 (sin planeta) o 2 (con planeta).")
-        y = (df["LABEL"].to_numpy() == 2).astype(int)
-    elif requiere_etiqueta:
-        raise ErrorDatos("El archivo necesita la columna LABEL.")
-    return X, y
-
-
 TAM_BLOQUE = 500   # filas que se validan a la vez, para no llenar la memoria con archivos grandes
 
 
