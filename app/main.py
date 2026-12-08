@@ -24,7 +24,19 @@ DESCRIPCION = """
 API REST que predice si una estrella tiene un **exoplaneta** a partir de su curva de luz
 (3.197 mediciones de brillo del telescopio Kepler de la NASA).
 
-La base de datos empieza vacía y toda la información se guarda en ella: no se trabaja con archivos.
+La base de datos empieza vacía y **toda la información se guarda en ella**: las filas de los CSV cargados,
+las predicciones y los modelos entrenados. No se trabaja con archivos.
+
+Flujo de uso:
+
+1. **Datos:** cargar un CSV con `LABEL` (`POST /datos/cargas`). Cada fila se valida: las inválidas y las
+   duplicadas no se cargan, y la respuesta dice cuántas hubo de cada tipo.
+2. **Entrenamiento:** entrenar una versión (`POST /modelo/entrenar`) con las filas cargadas y las
+   predicciones validadas por una persona.
+3. **Modelo:** revisar las métricas y su evolución por versión (`GET /modelo/metricas`).
+4. **Predicciones:** predecir estrellas nuevas (`POST /predicciones` o `POST /predicciones/archivo`).
+5. **Validación humana:** ingresar a mano el valor real de cada predicción (`PUT /predicciones/{id}/resultado-real`).
+6. Cargar más datos y reentrenar.
 """
 
 TAGS = [
@@ -304,6 +316,8 @@ def historial(origen: Optional[Literal["carga", "prediccion"]] = Query(None, des
 @app.get("/predicciones/{prediccion_id}", response_model=FilaDetalle, tags=["Predicciones"],
          summary="Detalle de una fila, con los 3.197 valores del flujo")
 def detalle_prediccion(prediccion_id: int):
+    """Devuelve una fila de la tabla `predicciones` (cargada o predicha) con las 3.197 mediciones de brillo
+    guardadas, además de `resultado_ia` y `resultado_real`."""
     with db.conectar() as con:
         fila = con.execute(f"{SELECT_HISTORIAL} WHERE p.id = ?", (prediccion_id,)).fetchone()
         blob = con.execute("SELECT flujo FROM predicciones WHERE id = ?", (prediccion_id,)).fetchone()
@@ -409,6 +423,8 @@ def versiones():
 @app.get("/modelo/versiones/{modelo_id}", response_model=VersionModelo, tags=["Modelo"],
          summary="Estado de una versión (sirve para seguir un entrenamiento)")
 def version(modelo_id: int):
+    """Estado de una versión: `entrenando`, `listo` o `error`, con sus métricas y filas usadas al terminar.
+    La interfaz lo consulta cada pocos segundos mientras entrena. No incluye el modelo guardado (BLOB)."""
     with db.conectar() as con:
         fila = con.execute(f"SELECT {modelo.COLUMNAS_MODELO} FROM modelos WHERE id = ?", (modelo_id,)).fetchone()
     if fila is None:
