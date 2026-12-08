@@ -30,6 +30,7 @@ La base de datos empieza vacía y toda la información se guarda en ella: no se 
 TAGS = [
     {"name": "Datos", "description": "Carga de archivos CSV validados fila por fila y resumen de la base."},
     {"name": "Predicciones", "description": "Clasificación de curvas de luz e historial."},
+    {"name": "Entrenamiento", "description": "Entrenamiento del modelo con los datos de la base."},
     {"name": "Modelo", "description": "Métricas de rendimiento y versiones del modelo."},
     {"name": "Sistema", "description": "Estado del servicio."},
 ]
@@ -141,6 +142,22 @@ class ResumenDatos(BaseModel):
     hay_modelo_activo: bool
     modelo_activo: Optional[str]
     entrenamiento_en_curso: bool
+
+
+class SolicitudEntrenamiento(BaseModel):
+    activar: bool = Field(True, description="Si es verdadero, la nueva versión pasa a ser la activa al terminar. "
+                                            "La primera versión se activa siempre.")
+
+
+class RespuestaEntrenamiento(BaseModel):
+    modelo_id: int
+    version: str
+    estado: str
+    filas_entrenamiento: int
+    filas_carga: int
+    filas_validadas: int
+    positivos: int
+    mensaje: str
 
 
 # ---------------------------------------------------------------- utilidades
@@ -266,6 +283,30 @@ def detalle_prediccion(prediccion_id: int):
     if fila is None:
         raise HTTPException(404, "Fila no encontrada.")
     return FilaDetalle(**dict(fila), flujo=db.blob_a_flujo(blob["flujo"]).astype(float).tolist())
+
+
+@app.post("/modelo/entrenar", response_model=RespuestaEntrenamiento, status_code=202, tags=["Entrenamiento"],
+          summary="Entrenar una nueva versión del modelo")
+def entrenar(solicitud: Optional[SolicitudEntrenamiento] = None):
+    """Entrena una nueva versión (`v1`, `v2`, ...) en segundo plano con las filas que tienen valor real:
+    las cargadas más las predicciones validadas por una persona, sin estrellas repetidas.
+    Nunca usa lo que generó la IA sin validar.
+
+    Usa los hiperparámetros del notebook 03, `scale_pos_weight` = negativos / positivos, validación cruzada
+    estratificada de 5 pliegues para las métricas y el umbral que maximiza F1, y entrena el modelo final con
+    todas las filas. Consulta el avance con `GET /modelo/versiones/{modelo_id}`.
+
+    Responde 422 si hay menos de 5 estrellas con planeta o menos de 5 sin planeta, y 409 si ya hay un
+    entrenamiento en curso."""
+    activar = True if solicitud is None else solicitud.activar
+    try:
+        r = modelo.iniciar_entrenamiento(activar)
+    except modelo.EntrenamientoEnCurso as e:
+        raise HTTPException(409, str(e))
+    except modelo.ErrorDatos as e:
+        raise HTTPException(422, str(e))
+    return RespuestaEntrenamiento(**r, mensaje=f"Entrenamiento de {r['version']} iniciado con "
+                                  f"{r['filas_entrenamiento']} filas. Consulta GET /modelo/versiones/{r['modelo_id']}.")
 
 
 @app.get("/modelo/metricas", tags=["Modelo"], summary="Métricas de rendimiento del modelo activo")
