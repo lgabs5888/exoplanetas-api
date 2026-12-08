@@ -1,8 +1,8 @@
 """Pruebas de la API. Usan una base de datos temporal (vacía al empezar) y curvas sintéticas."""
 import io
-import json
 import os
 import tempfile
+import time
 
 import numpy as np
 import pandas as pd
@@ -13,7 +13,7 @@ os.environ["EXO_DB"] = os.path.join(os.environ["EXO_ALMACENAMIENTO"], "prueba.db
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import db, modelo  # noqa: E402
+from app import db  # noqa: E402
 from app.main import app  # noqa: E402
 
 N = 3197
@@ -63,6 +63,16 @@ def carga_2():
     return pd.concat([nuevas, CARGA_1.iloc[[0, 5, 10]], nuevas.iloc[[1, 2]], malas], ignore_index=True)
 
 
+def esperar(cliente, modelo_id):
+    """Espera a que termine el entrenamiento en segundo plano."""
+    for _ in range(600):
+        v = cliente.get(f"/modelo/versiones/{modelo_id}").json()
+        if v["estado"] != "entrenando":
+            return v
+        time.sleep(0.5)
+    raise AssertionError("El entrenamiento no terminó a tiempo.")
+
+
 @pytest.fixture(scope="module")
 def cliente():
     with TestClient(app) as c:
@@ -74,6 +84,8 @@ def test_base_empieza_vacia(cliente):
     assert cliente.get("/modelo/versiones").json() == []
     assert cliente.get("/predicciones").json()["total"] == 0
     assert cliente.get("/modelo/metricas").status_code == 503
+    r = cliente.post("/modelo/entrenar", json={"activar": True})
+    assert r.status_code == 422 and "al menos 5" in r.json()["detail"]
 
 
 def test_predecir_sin_modelo_da_503(cliente):
@@ -149,15 +161,26 @@ def test_lista_de_cargas_y_resumen(cliente):
     assert res["predicciones"] == 0 and not res["hay_modelo_activo"]
 
 
-def test_modelo_guardado_en_la_base_predice(cliente):
-    df = tabla(12, 68)
-    X, y = df[COLUMNAS].to_numpy(np.float32), (df["LABEL"].to_numpy() == 2).astype(int)
-    xgb, umbral, metricas, hp = modelo.entrenar(X, y)
-    with db.conectar() as con:
-        con.execute("INSERT INTO modelos (version, algoritmo, hiperparametros, umbral, metricas, modelo, estado, activo)"
-                    " VALUES ('v1', 'XGBoost', ?, ?, ?, ?, 'listo', 1)",
-                    (json.dumps(hp), umbral, json.dumps(metricas), modelo.modelo_a_blob(xgb)))
+def test_entrenamiento_y_version_activa(cliente):
+    r = cliente.post("/modelo/entrenar", json={"activar": True})
+    assert r.status_code == 202
+    e = r.json()
+    assert e["version"] == "v1" and e["estado"] == "entrenando"
+    assert (e["filas_entrenamiento"], e["filas_carga"], e["filas_validadas"], e["positivos"]) == (120, 120, 0, 18)
+    assert cliente.post("/modelo/entrenar", json={"activar": True}).status_code == 409   # ya hay uno en curso
 
+    v = esperar(cliente, e["modelo_id"])
+    assert v["estado"] == "listo", v["mensaje_error"]
+    assert v["activo"] and v["filas_entrenamiento"] == 120 and v["positivos"] == 18 and 0 < v["umbral"] < 1
+    cv = v["metricas"]["validacion_cruzada"]
+    assert cv["estrellas"] == 120 and cv["con_planeta"] == 18 and 0 <= cv["ap"] <= 1 + 1e-9
+    assert v["hiperparametros"]["n_estimators"] == 400 and v["hiperparametros"]["scale_pos_weight"] == 102 / 18
+    assert "modelo" not in v and "modelo" not in cliente.get("/modelo/versiones").json()[0]
+    assert cliente.get("/salud").json()["modelo_activo"] == "v1"
+    assert cliente.get("/datos/resumen").json()["hay_modelo_activo"]
+
+
+def test_prediccion_con_modelo_de_la_base(cliente):
     r = cliente.post("/predicciones", json={"flux": curva(True).tolist(), "identificador": "estrella-prueba"})
     assert r.status_code == 200
     p = r.json()
@@ -166,7 +189,16 @@ def test_modelo_guardado_en_la_base_predice(cliente):
     detalle = cliente.get(f"/predicciones/{p['id']}").json()
     assert detalle["origen"] == "prediccion" and len(detalle["flujo"]) == N
     assert detalle["resultado_real"] is None and detalle["identificador"] == "estrella-prueba"
-    assert "modelo" not in cliente.get("/modelo/versiones").json()[0]
+
+
+def test_version_sin_activar(cliente):
+    r = cliente.post("/modelo/entrenar", json={"activar": False})
+    v = esperar(cliente, r.json()["modelo_id"])
+    assert v["version"] == "v2" and v["estado"] == "listo" and not v["activo"]
+    assert cliente.get("/salud").json()["modelo_activo"] == "v1"
+    assert cliente.put(f"/modelo/versiones/{v['id']}/activar").json()["activo"]
+    assert cliente.get("/salud").json()["modelo_activo"] == "v2"
+    assert cliente.put("/modelo/versiones/999/activar").status_code == 404
 
 
 def test_prediccion_longitud_incorrecta(cliente):
