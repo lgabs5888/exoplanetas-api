@@ -203,3 +203,82 @@ def test_version_sin_activar(cliente):
 
 def test_prediccion_longitud_incorrecta(cliente):
     assert cliente.post("/predicciones", json={"flux": [1.0] * 10}).status_code == 422
+
+
+# Lote para predecir: 6 estrellas (2 con planeta) y una de ellas con un valor inválido.
+# Trae LABEL, pero en las predicciones se ignora: el valor real solo lo ingresa una persona.
+LOTE = tabla(2, 4).astype(object)
+LOTE.loc[3, "FLUX.20"] = "abc"
+
+
+def test_prediccion_csv_con_filas_invalidas(cliente):
+    r = cliente.post("/predicciones/archivo", files={"archivo": ("lote.csv", a_csv(LOTE), "text/csv")})
+    assert r.status_code == 200
+    p = r.json()
+    assert (p["total"], p["predichas"], p["invalidas"]) == (6, 5, 1)
+    assert p["motivos_invalidas"] == ["Fila 4: FLUX.20 no es un número"]
+    assert [x["identificador"] for x in p["resultados"]] == [f"lote - fila {i}" for i in (1, 2, 3, 5, 6)]
+    assert all(x["resultado_real"] is None and x["resultado_ia"] in (0, 1) for x in p["resultados"])
+    assert p["con_planeta"] == sum(x["resultado_ia"] for x in p["resultados"])
+
+
+def test_validacion_humana(cliente):
+    pendientes = cliente.get("/predicciones", params={"estado": "pendiente", "limite": 5}).json()["items"]
+    assert len(pendientes) == 5 and all(f["origen"] == "prediccion" for f in pendientes)
+    reales = {f"lote - fila {i}": int(LOTE.loc[i - 1, "LABEL"] == 2) for i in (1, 2, 3, 5, 6)}
+    for f in pendientes:
+        r = cliente.put(f"/predicciones/{f['id']}/resultado-real", json={"resultado_real": reales[f["identificador"]]})
+        assert r.status_code == 200
+        assert r.json()["resultado_real"] == reales[f["identificador"]] and r.json()["validado_en"]
+
+    # con null se borra la validación, y se puede volver a ingresar
+    uno = pendientes[0]["id"]
+    r = cliente.put(f"/predicciones/{uno}/resultado-real", json={"resultado_real": None}).json()
+    assert r["resultado_real"] is None and r["validado_en"] is None
+    cliente.put(f"/predicciones/{uno}/resultado-real", json={"resultado_real": reales[pendientes[0]["identificador"]]})
+
+    carga = cliente.get("/predicciones", params={"origen": "carga", "limite": 1}).json()["items"][0]
+    r = cliente.put(f"/predicciones/{carga['id']}/resultado-real", json={"resultado_real": 1})
+    assert r.status_code == 409 and r.json()["detail"] == "Las filas cargadas ya traen su valor real."
+    assert cliente.put("/predicciones/99999/resultado-real", json={"resultado_real": 1}).status_code == 404
+    assert cliente.put(f"/predicciones/{uno}/resultado-real", json={"resultado_real": 2}).status_code == 422
+
+    m = cliente.get("/modelo/metricas").json()["monitoreo"]     # las 5 las predijo v2, el modelo activo
+    assert m["predicciones_validadas"] == 5 and m["vp"] + m["fp"] + m["fn"] + m["vn"] == 5
+
+
+def test_historial_con_filtros(cliente):
+    def total(**params):
+        return cliente.get("/predicciones", params=params).json()["total"]
+    assert total(origen="carga") == 120
+    assert total(origen="prediccion") == 6
+    assert total(estado="validada") == 5 and total(estado="pendiente") == 1
+    assert total() == 126
+    pagina = cliente.get("/predicciones", params={"limite": 2, "desplazamiento": 2}).json()
+    todas = cliente.get("/predicciones", params={"limite": 4}).json()["items"]
+    assert [f["id"] for f in pagina["items"]] == [f["id"] for f in todas[2:4]]
+    fila = cliente.get("/predicciones", params={"estado": "validada", "limite": 1}).json()["items"][0]
+    assert fila["modelo_version"] == "v2" and fila["resultado_ia"] in (0, 1) and fila["resultado_real"] in (0, 1)
+    assert "flujo" not in fila
+
+
+def test_reentrenamiento_cuenta_las_filas_validadas(cliente):
+    res = cliente.get("/datos/resumen").json()
+    assert (res["predicciones"], res["predicciones_validadas"], res["predicciones_pendientes"]) == (6, 5, 1)
+    assert res["filas_para_entrenar"] == 125 and res["filas_para_entrenar_validadas"] == 5
+
+    e = cliente.post("/modelo/entrenar", json={"activar": True}).json()
+    assert (e["version"], e["filas_entrenamiento"], e["filas_carga"], e["filas_validadas"]) == ("v3", 125, 120, 5)
+    v = esperar(cliente, e["modelo_id"])
+    assert v["estado"] == "listo" and v["activo"] and v["metricas"]["validacion_cruzada"]["estrellas"] == 125
+
+
+def test_metricas_con_evolucion(cliente):
+    m = cliente.get("/modelo/metricas").json()
+    assert m["version"] == "v3" and m["filas_entrenamiento"] == 125 and m["filas_validadas"] == 5
+    assert m["monitoreo"] is None                       # v3 todavía no tiene predicciones validadas
+    evolucion = m["evolucion"]
+    assert [v["version"] for v in evolucion] == ["v1", "v2", "v3"]
+    assert [v["filas_entrenamiento"] for v in evolucion] == [120, 120, 125]
+    assert all(v[k] is not None for v in evolucion for k in ("ap", "recall", "precision", "f1", "umbral"))
+    assert [v["activo"] for v in evolucion] == [False, False, True]
