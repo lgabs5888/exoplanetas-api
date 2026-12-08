@@ -10,7 +10,7 @@ from fastapi import FastAPI, File, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from . import config, db, modelo
+from . import config, datos, db, modelo
 from .preprocesamiento import N_MEDICIONES
 
 
@@ -28,6 +28,7 @@ La base de datos empieza vacía y toda la información se guarda en ella: no se 
 """
 
 TAGS = [
+    {"name": "Datos", "description": "Carga de archivos CSV validados fila por fila y resumen de la base."},
     {"name": "Predicciones", "description": "Clasificación de curvas de luz e historial."},
     {"name": "Modelo", "description": "Métricas de rendimiento y versiones del modelo."},
     {"name": "Sistema", "description": "Estado del servicio."},
@@ -107,6 +108,41 @@ class VersionModelo(BaseModel):
     finalizado_en: Optional[str]
 
 
+class ResultadoCarga(BaseModel):
+    carga_id: int
+    nombre_archivo: str
+    filas_enviadas: int
+    filas_cargadas: int = Field(..., description="Filas nuevas registradas en la tabla predicciones.")
+    filas_duplicadas: int = Field(..., description="Ya estaban en la base o se repetían en el mismo archivo.")
+    filas_invalidas: int = Field(..., description="Valores vacíos, no numéricos o infinitos, o LABEL distinto de 1 y 2.")
+    motivos_invalidas: List[str] = Field(..., description=f"Motivo de las primeras {config.MAX_MOTIVOS} filas inválidas.")
+    mensaje: str
+
+
+class Carga(BaseModel):
+    id: int
+    nombre_archivo: str
+    filas_enviadas: int
+    filas_cargadas: int
+    filas_duplicadas: int
+    filas_invalidas: int
+    cargado_en: str
+
+
+class ResumenDatos(BaseModel):
+    filas_carga: int = Field(..., description="Filas que vienen de archivos cargados.")
+    predicciones: int = Field(..., description="Filas generadas por la IA.")
+    predicciones_validadas: int = Field(..., description="Predicciones con valor real ingresado por una persona.")
+    predicciones_pendientes: int
+    filas_para_entrenar: int = Field(..., description="Cargas + predicciones validadas, sin estrellas repetidas.")
+    positivos_para_entrenar: int = Field(..., description="Estrellas con planeta entre las filas para entrenar.")
+    filas_para_entrenar_de_carga: int
+    filas_para_entrenar_validadas: int
+    hay_modelo_activo: bool
+    modelo_activo: Optional[str]
+    entrenamiento_en_curso: bool
+
+
 # ---------------------------------------------------------------- utilidades
 def _texto(pred: int) -> str:
     return "Con planeta" if pred == 1 else "Sin planeta"
@@ -149,6 +185,36 @@ def salud():
     """Indica si el servicio responde y qué versión del modelo está activa (vacío si todavía no hay)."""
     activo = modelo.modelo_activo()
     return {"estado": "ok", "modelo_activo": activo["version"] if activo else None}
+
+
+@app.post("/datos/cargas", response_model=ResultadoCarga, status_code=201, tags=["Datos"],
+          summary="Cargar un CSV con estrellas etiquetadas")
+def cargar_datos(archivo: UploadFile = File(..., description="CSV con LABEL (1 = sin planeta, 2 = con planeta) y FLUX.1 a FLUX.3197.")):
+    """Valida el archivo fila por fila y lo compara con la base:
+
+    * fila **inválida** (FLUX vacío, no numérico o infinito, o LABEL distinto de 1 y 2): no se carga;
+    * fila **duplicada** (ya está en la base o se repite en el mismo archivo): no se carga;
+    * fila **nueva**: se registra en `predicciones` con `origen = 'carga'` y su valor en `resultado_real`.
+
+    El archivo no se guarda en disco: solo sus filas, en la base de datos. Si el archivo completo no sirve
+    (no es un CSV, no tiene filas, faltan columnas FLUX o LABEL), responde 422 y no registra nada."""
+    try:
+        lectura = modelo.leer_filas(archivo.file, con_etiqueta=True)
+    except modelo.ErrorDatos as e:
+        raise HTTPException(422, str(e))
+    return datos.registrar_carga(archivo.filename, lectura)
+
+
+@app.get("/datos/cargas", response_model=List[Carga], tags=["Datos"], summary="Listar las cargas realizadas")
+def listar_cargas():
+    """Resumen de cada archivo cargado, de la carga más reciente a la más antigua."""
+    return datos.listar_cargas()
+
+
+@app.get("/datos/resumen", response_model=ResumenDatos, tags=["Datos"], summary="Resumen de la base de datos")
+def resumen_datos():
+    """Cuántas filas hay de cargas y de predicciones, cuántas validó una persona y con cuántas se entrenaría."""
+    return datos.resumen()
 
 
 @app.post("/predicciones", response_model=ResultadoPrediccion, tags=["Predicciones"],

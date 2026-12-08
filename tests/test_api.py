@@ -43,6 +43,26 @@ def a_csv(df):
     return buf.getvalue().encode()
 
 
+def cargar(cliente, nombre, contenido):
+    return cliente.post("/datos/cargas", files={"archivo": (nombre, contenido, "text/csv")})
+
+
+# Carga inicial: 80 estrellas, 12 con tránsitos periódicos
+CARGA_1 = tabla(12, 68)
+
+
+def carga_2():
+    """20 filas nuevas + 3 que ya están en la carga 1 + 2 repetidas en el mismo archivo + 5 inválidas."""
+    nuevas = tabla(3, 17)
+    malas = tabla(0, 5).astype(object)
+    malas.loc[0, "FLUX.845"] = ""
+    malas.loc[1, "FLUX.10"] = "abc"
+    malas.loc[2, "FLUX.7"] = "inf"
+    malas.loc[3, "LABEL"] = 3
+    malas.loc[4, "LABEL"] = ""
+    return pd.concat([nuevas, CARGA_1.iloc[[0, 5, 10]], nuevas.iloc[[1, 2]], malas], ignore_index=True)
+
+
 @pytest.fixture(scope="module")
 def cliente():
     with TestClient(app) as c:
@@ -74,6 +94,59 @@ def test_flujo_y_huella():
 def test_no_quedan_endpoints_de_archivos(cliente):
     assert cliente.post("/modelo/reentrenar", json={"archivo_id": 1}).status_code == 404
     assert cliente.get("/entrenamiento/archivos").status_code == 404
+
+
+def test_carga_valida(cliente):
+    r = cargar(cliente, "carga_1.csv", a_csv(CARGA_1))
+    assert r.status_code == 201
+    c = r.json()
+    assert (c["filas_enviadas"], c["filas_cargadas"], c["filas_duplicadas"], c["filas_invalidas"]) == (80, 80, 0, 0)
+    assert c["mensaje"] == ("Se enviaron 80 filas para carga: se cargaron exitosamente 80 filas; "
+                            "0 filas no fueron cargadas por duplicidad; 0 filas eran inválidas.")
+    fila = cliente.get("/predicciones", params={"limite": 1}).json()["items"][0]
+    assert fila["origen"] == "carga" and fila["resultado_ia"] is None and fila["resultado_real"] in (0, 1)
+    assert fila["identificador"] == "carga_1 - fila 80"
+
+
+def test_segunda_carga_con_duplicadas_e_invalidas(cliente):
+    r = cargar(cliente, "carga_2.csv", a_csv(carga_2()))
+    assert r.status_code == 201
+    c = r.json()
+    assert (c["filas_enviadas"], c["filas_cargadas"], c["filas_duplicadas"], c["filas_invalidas"]) == (30, 20, 5, 5)
+    assert c["motivos_invalidas"] == ["Fila 26: FLUX.845 está vacío", "Fila 27: FLUX.10 no es un número",
+                                      "Fila 28: FLUX.7 es infinito", "Fila 29: LABEL debe ser 1 o 2",
+                                      "Fila 30: LABEL debe ser 1 o 2"]
+    assert c["mensaje"] == ("Se enviaron 30 filas para carga: se cargaron exitosamente 20 filas; "
+                            "5 filas no fueron cargadas por duplicidad; 5 filas eran inválidas.")
+
+    # al repetir el archivo, todas las filas válidas son duplicadas
+    c = cargar(cliente, "carga_2.csv", a_csv(carga_2().iloc[:25])).json()
+    assert (c["filas_cargadas"], c["filas_duplicadas"], c["filas_invalidas"]) == (20, 5, 0)
+
+
+def test_repetir_la_misma_carga(cliente):
+    c = cargar(cliente, "carga_1.csv", a_csv(CARGA_1)).json()
+    assert (c["filas_enviadas"], c["filas_cargadas"], c["filas_duplicadas"]) == (80, 0, 80)
+
+
+def test_archivos_que_no_sirven(cliente):
+    antes = len(cliente.get("/datos/cargas").json())
+    r = cargar(cliente, "x.csv", b"LABEL,a,b\n1,1,2\n")                                    # sin columnas FLUX
+    assert r.status_code == 422 and "FLUX.1" in r.json()["detail"]
+    assert cargar(cliente, "x.csv", a_csv(tabla(2, 2, con_label=False))).status_code == 422   # sin LABEL
+    assert cargar(cliente, "x.csv", a_csv(tabla(0, 0))).status_code == 422                   # sin filas
+    assert cargar(cliente, "x.csv", b"").status_code == 422                                   # vacío
+    assert cargar(cliente, "x.csv", b"\x00\xff\xfe binario").status_code == 422              # no es un CSV
+    assert len(cliente.get("/datos/cargas").json()) == antes
+
+
+def test_lista_de_cargas_y_resumen(cliente):
+    cargas = cliente.get("/datos/cargas").json()
+    assert [c["filas_cargadas"] for c in cargas] == [0, 20, 20, 80]       # la más reciente primero
+    res = cliente.get("/datos/resumen").json()
+    assert res["filas_carga"] == 120 and res["filas_para_entrenar"] == 120
+    assert res["positivos_para_entrenar"] == 12 + 3 + 3
+    assert res["predicciones"] == 0 and not res["hay_modelo_activo"]
 
 
 def test_modelo_guardado_en_la_base_predice(cliente):
