@@ -18,6 +18,10 @@ def iniciar():
     config.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with conectar() as con:
         con.executescript(config.SCHEMA.read_text(encoding="utf-8"))
+        # Si el servicio se apagó a mitad de un entrenamiento, esa versión no terminó
+        con.execute("UPDATE modelos SET estado = 'error', finalizado_en = datetime('now'),"
+                    " mensaje_error = 'El servicio se reinició durante el entrenamiento.'"
+                    " WHERE estado = 'entrenando'")
 
 
 @contextmanager

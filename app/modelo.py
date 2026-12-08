@@ -1,5 +1,8 @@
-"""Lectura de datos, modelo activo y predicción. El modelo se guarda dentro de la base (BLOB)."""
+"""Lectura de datos, entrenamiento, modelo activo y predicción. El modelo se guarda dentro de la base (BLOB)."""
 import io
+import json
+import threading
+import traceback
 
 import numpy as np
 import pandas as pd
@@ -8,11 +11,12 @@ from sklearn.metrics import (average_precision_score, confusion_matrix, f1_score
 from sklearn.model_selection import StratifiedKFold
 from xgboost import XGBClassifier
 
-from . import config, db
+from . import config, datos, db
 from .preprocesamiento import N_MEDICIONES, espectro_fourier, limpiar_curvas
 
 COLUMNAS_FLUX = [f"FLUX.{i}" for i in range(1, N_MEDICIONES + 1)]
 _cache = {"id": None, "modelo": None}
+_lock_entrenamiento = threading.Lock()
 
 
 class ErrorDatos(ValueError):
@@ -220,3 +224,71 @@ def entrenar(X, y):
     hp_guardados = {**hp, "sigma": config.SIGMA, "ventana": config.VENTANA,
                     "pliegues": config.PLIEGUES, "semilla": config.SEMILLA}
     return final, umbral, metricas, hp_guardados
+
+
+class EntrenamientoEnCurso(RuntimeError):
+    """Ya hay un entrenamiento corriendo."""
+
+
+def filas_para_entrenar():
+    """Filas con valor real: las cargadas más las predicciones validadas por una persona.
+
+    Nunca incluye lo que generó la IA sin validar. No repite huellas y respeta el orden por id.
+    Devuelve (X, y, filas de carga, filas validadas)."""
+    with db.conectar() as con:
+        filas = con.execute("SELECT origen, flujo, resultado_real " + datos.SQL_FILAS_PARA_ENTRENAR
+                            + " ORDER BY id").fetchall()
+    if not filas:
+        return np.empty((0, N_MEDICIONES), dtype=np.float32), np.empty(0, dtype=int), 0, 0
+    X = np.vstack([db.blob_a_flujo(f["flujo"]) for f in filas])
+    y = np.array([f["resultado_real"] for f in filas], dtype=int)
+    de_carga = sum(f["origen"] == "carga" for f in filas)
+    return X, y, de_carga, len(filas) - de_carga
+
+
+def iniciar_entrenamiento(activar: bool):
+    """Crea la versión (v1, v2, ...) en estado 'entrenando' y entrena en un hilo en segundo plano."""
+    if not _lock_entrenamiento.acquire(blocking=False):
+        raise EntrenamientoEnCurso("Ya hay un entrenamiento en curso. Espera a que termine.")
+    try:
+        X, y, de_carga, validadas = filas_para_entrenar()
+        positivos, negativos = int(y.sum()), int(len(y) - y.sum())
+        if positivos < config.PLIEGUES or negativos < config.PLIEGUES:
+            raise ErrorDatos(f"Para entrenar se necesitan al menos {config.PLIEGUES} estrellas con planeta y "
+                             f"{config.PLIEGUES} sin planeta; hay {positivos} con planeta y {negativos} sin planeta. "
+                             "Carga más datos o valida predicciones.")
+        hp = {**config.HIPERPARAMETROS, "sigma": config.SIGMA, "ventana": config.VENTANA,
+              "pliegues": config.PLIEGUES, "semilla": config.SEMILLA}
+        with db.conectar() as con:
+            version = f"v{con.execute('SELECT COUNT(*) FROM modelos').fetchone()[0] + 1}"
+            cur = con.execute(
+                "INSERT INTO modelos (version, algoritmo, hiperparametros, estado, filas_entrenamiento, filas_carga,"
+                " filas_validadas, positivos) VALUES (?, 'XGBoost', ?, 'entrenando', ?, ?, ?, ?)",
+                (version, json.dumps(hp), len(y), de_carga, validadas, positivos))
+            modelo_id = cur.lastrowid
+    except Exception:
+        _lock_entrenamiento.release()
+        raise
+    threading.Thread(target=_entrenar_en_segundo_plano, args=(modelo_id, X, y, activar), daemon=True).start()
+    return {"modelo_id": modelo_id, "version": version, "estado": "entrenando", "filas_entrenamiento": len(y),
+            "filas_carga": de_carga, "filas_validadas": validadas, "positivos": positivos}
+
+
+def _entrenar_en_segundo_plano(modelo_id, X, y, activar):
+    try:
+        xgb, umbral, metricas, hp = entrenar(X, y)
+        with db.conectar() as con:
+            con.execute("UPDATE modelos SET estado = 'listo', umbral = ?, metricas = ?, hiperparametros = ?,"
+                        " modelo = ?, finalizado_en = datetime('now') WHERE id = ?",
+                        (umbral, json.dumps(metricas), json.dumps(hp), modelo_a_blob(xgb), modelo_id))
+            hay_activo = con.execute("SELECT COUNT(*) FROM modelos WHERE activo = 1").fetchone()[0]
+            if activar or not hay_activo:          # la primera versión se activa siempre
+                con.execute("UPDATE modelos SET activo = 0 WHERE activo = 1")
+                con.execute("UPDATE modelos SET activo = 1 WHERE id = ?", (modelo_id,))
+    except Exception as e:  # noqa: BLE001  (el modelo activo no cambia)
+        traceback.print_exc()
+        with db.conectar() as con:
+            con.execute("UPDATE modelos SET estado = 'error', mensaje_error = ?, finalizado_en = datetime('now')"
+                        " WHERE id = ?", (str(e) or type(e).__name__, modelo_id))
+    finally:
+        _lock_entrenamiento.release()
